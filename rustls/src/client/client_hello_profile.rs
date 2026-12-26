@@ -39,10 +39,11 @@ pub struct ClientHelloProfile {
     /// Advertise GREASE values (RFC 8701).
     ///
     /// When set, a reserved value is prepended to the cipher suite list,
-    /// supported groups list, key share list, signature algorithms list, and
-    /// supported versions list, and two distinct GREASE extensions bracket the
-    /// extension list (leading empty body, trailing single zero byte, before
-    /// any `pre_shared_key` offer).
+    /// supported groups list, key share list, and supported versions list,
+    /// and two distinct GREASE extensions bracket the extension list (leading
+    /// empty body, trailing single zero byte, before any `pre_shared_key`
+    /// offer). Matches BoringSSL/Chrome (which does not place GREASE in
+    /// `signature_algorithms`).
     pub grease: bool,
 
     /// Send a GREASE `encrypted_client_hello` extension sized like BoringSSL's.
@@ -91,7 +92,6 @@ pub(crate) struct Grease {
     pub(crate) cipher_suite: u16,
     pub(crate) named_group: u16,
     pub(crate) version: u16,
-    pub(crate) signature_scheme: u16,
     pub(crate) first_extension: u16,
     pub(crate) last_extension: u16,
 }
@@ -104,7 +104,7 @@ impl Grease {
     pub(crate) const LAST_EXTENSION_PAYLOAD: [u8; 1] = [0x00];
 
     pub(crate) fn new(random: &'static dyn SecureRandom) -> Result<Self, Error> {
-        let mut seed = [0u8; 6];
+        let mut seed = [0u8; 5];
         random.fill(&mut seed)?;
 
         let pick = |byte: u8| GREASE_VALUES[usize::from(byte & 0x0f)];
@@ -121,7 +121,6 @@ impl Grease {
             cipher_suite: pick(seed[0]),
             named_group: pick(seed[1]),
             version: pick(seed[2]),
-            signature_scheme: pick(seed[5]),
             first_extension,
             last_extension,
         })

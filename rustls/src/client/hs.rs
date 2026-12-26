@@ -414,10 +414,6 @@ fn emit_client_hello_for_retry(
             groups.insert(0, NamedGroup::from(grease.named_group));
         }
 
-        if let Some(schemes) = exts.signature_schemes.as_mut() {
-            schemes.insert(0, crate::SignatureScheme::from(grease.signature_scheme));
-        }
-
         // A retry may only have a share for the group the server asked for.
         let group_requested = retryreq.is_some_and(|retry| retry.key_share.is_some());
         if let Some(shares) = exts

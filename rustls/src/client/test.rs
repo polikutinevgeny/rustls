@@ -1131,8 +1131,7 @@ mod client_hello_profile_tests {
             .chunks_exact(2)
             .map(|p| u16::from_be_bytes([p[0], p[1]]))
             .collect();
-        assert!(is_grease(sigs[0]));
-        assert_eq!(&sigs[1..], &[0x0403, 0x0804]);
+        assert_eq!(sigs, &[0x0403, 0x0804]);
     }
 
     #[test]
