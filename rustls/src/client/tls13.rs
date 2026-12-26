@@ -8,6 +8,7 @@ use subtle::ConstantTimeEq;
 use super::client_conn::ClientConnectionData;
 use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
 use crate::check::inappropriate_handshake_message;
+use crate::client::client_hello_profile::APPLICATION_SETTINGS;
 use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
 use crate::client::ech::{self, EchState, EchStatus};
 use crate::client::{ClientConfig, ClientSessionStore, hs};
@@ -597,6 +598,9 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         self.transcript.add_message(&m);
 
         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        cx.data.application_settings = exts
+            .unknown_extensions
+            .contains(&APPLICATION_SETTINGS);
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1403,6 +1407,15 @@ fn emit_certverify_tls13(
     Ok(())
 }
 
+/// Answer a server that accepted `application_settings`, with empty settings.
+fn emit_application_settings_tls13(flight: &mut HandshakeFlightTls13<'_>) {
+    let [high, low] = APPLICATION_SETTINGS.to_be_bytes();
+    flight.add(HandshakeMessagePayload(HandshakePayload::Unknown((
+        HandshakeType::EncryptedExtensions,
+        Payload::new(vec![0, 4, high, low, 0, 0]),
+    ))));
+}
+
 fn emit_finished_tls13(flight: &mut HandshakeFlightTls13<'_>, verify_data: &crypto::hmac::Tag) {
     let verify_data_payload = Payload::new(verify_data.as_ref());
 
@@ -1472,6 +1485,7 @@ impl State<ClientConnectionData> for ExpectFinished {
         st.transcript.add_message(&m);
 
         let hash_after_handshake = st.transcript.current_hash();
+        let application_settings = cx.data.application_settings && !cx.common.early_traffic;
         /* The EndOfEarlyData message to server is still encrypted with early data keys,
          * but appears in the transcript after the server Finished. */
         if cx.common.early_traffic {
@@ -1483,6 +1497,10 @@ impl State<ClientConnectionData> for ExpectFinished {
         }
 
         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
+
+        if application_settings {
+            emit_application_settings_tls13(&mut flight);
+        }
 
         /* Send our authentication/finished messages.  These are still encrypted
          * with our handshake keys. */

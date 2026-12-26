@@ -783,6 +783,7 @@ fn sample_client_hello_payload() -> ClientHelloPayload {
             named_groups: Some(vec![NamedGroup::X25519]),
             protocols: Some(vec![ProtocolName::from(vec![0])]),
             supported_versions: Some(SupportedProtocolVersions {
+                grease: None,
                 tls13: true,
                 ..Default::default()
             }),
@@ -1049,4 +1050,19 @@ fn sample_certificate_status() -> CertificateStatus<'static> {
     CertificateStatus {
         ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
     }
+}
+
+#[test]
+fn certificate_entry_may_carry_scts() {
+    let entry = |typ: [u8; 2]| {
+        let mut bytes = vec![0, 0, 1, 0xaa, 0, 4];
+        bytes.extend(typ);
+        bytes.extend([0, 0]);
+        CertificateEntry::read_bytes(&bytes).map(|_| ())
+    };
+    assert_eq!(entry([0x00, 0x12]), Ok(()));
+    assert_eq!(
+        entry([0xff, 0x12]),
+        Err(InvalidMessage::UnknownCertificateExtension)
+    );
 }

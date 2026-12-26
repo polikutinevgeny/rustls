@@ -10,7 +10,7 @@ use super::hs::{self, ClientHelloInput};
 #[cfg(feature = "std")]
 use crate::WantsVerifier;
 use crate::builder::ConfigBuilder;
-use crate::client::{EchMode, EchStatus};
+use crate::client::{ClientHelloProfile, EchMode, EchStatus};
 use crate::common_state::{CommonState, Protocol, Side};
 use crate::conn::{ConnectionCore, UnbufferedConnectionCommon};
 use crate::crypto::{CryptoProvider, SupportedKxGroup};
@@ -298,6 +298,11 @@ pub struct ClientConfig {
     ///
     /// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
     pub send_ticket_request: Option<TicketRequest>,
+
+    /// How the `ClientHello` should look on the wire.
+    ///
+    /// The default sends what rustls has always sent. See [`ClientHelloProfile`].
+    pub client_hello_profile: Arc<ClientHelloProfile>,
 }
 
 /// Desired session ticket counts for the RFC 9149 `ticket_request` extension.
@@ -1257,6 +1262,8 @@ pub struct ClientConnectionData {
     pub(super) ech_status: EchStatus,
     pub(super) reality: Option<alloc::boxed::Box<dyn crate::reality::ClientHooks>>,
     pub(super) reality_client_hello: Vec<u8>,
+    /// The server accepted `application_settings` (`0x44cd`).
+    pub(super) application_settings: bool,
 }
 
 impl ClientConnectionData {
@@ -1266,6 +1273,7 @@ impl ClientConnectionData {
             ech_status: EchStatus::NotOffered,
             reality: None,
             reality_client_hello: Vec::new(),
+            application_settings: false,
         }
     }
 }

@@ -14,6 +14,7 @@ use crate::SupportedCipherSuite;
 use crate::bs_debug;
 use crate::check::inappropriate_handshake_message;
 use crate::client::client_conn::ClientConnectionData;
+use crate::client::client_hello_profile::{Grease, grease_ech};
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
 use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
@@ -28,12 +29,12 @@ use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace};
 use crate::msgs::base::Payload;
 use crate::msgs::codec::Codec;
-use crate::msgs::enums::{Compression, ExtensionType};
+use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
-    HandshakePayload, HelloRetryRequest, ProtocolName, PskKeyExchangeModes, Random,
-    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
+    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
+    RawExtension, ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
     TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
@@ -120,12 +121,18 @@ impl ClientHelloInput {
             None => SessionId::random(config.provider.secure_random)?,
         };
 
+        let grease = match config.client_hello_profile.grease {
+            true => Some(Grease::new(config.provider.secure_random)?),
+            false => None,
+        };
+
         let hello = ClientHelloDetails::new(
             extra_exts
                 .protocols
                 .clone()
                 .unwrap_or_default(),
             crate::rand::random_u16(config.provider.secure_random)?,
+            grease,
         );
 
         Ok(Self {
@@ -205,10 +212,11 @@ fn emit_client_hello_for_retry(
     // builder semantics.
     let forbids_tls12 = cx.common.is_quic() || ech_state.is_some();
 
-    let supported_versions = SupportedProtocolVersions {
+    let mut supported_versions = SupportedProtocolVersions {
         tls12: config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
             && !forbids_tls12,
         tls13: config.supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol),
+        grease: None,
     };
 
     // should be unreachable thanks to config builder
@@ -228,8 +236,14 @@ fn emit_client_hello_for_retry(
         supported_versions: Some(supported_versions),
         signature_schemes: Some(
             config
-                .verifier
-                .supported_verify_schemes(),
+                .client_hello_profile
+                .signature_schemes
+                .clone()
+                .unwrap_or_else(|| {
+                    config
+                        .verifier
+                        .supported_verify_schemes()
+                }),
         ),
         extended_master_secret_request: Some(()),
         certificate_status_request: Some(CertificateStatusRequest::build_ocsp()),
@@ -357,19 +371,106 @@ fn emit_client_hello_for_retry(
     // but they also need to keep the same order as the previous ClientHello
     exts.order_seed = input.hello.extension_order_seed;
 
-    let mut cipher_suites: Vec<_> = config
-        .provider
-        .cipher_suites
-        .iter()
-        .filter_map(|cs| match cs.usable_for_protocol(cx.common.protocol) {
-            true => Some(cs.suite()),
-            false => None,
-        })
-        .collect();
+    let profile = &config.client_hello_profile;
 
-    if supported_versions.tls12 {
-        // We don't do renegotiation at all, in fact.
-        cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+    let mut cipher_suites: Vec<_> = match &profile.cipher_suites {
+        Some(suites) => suites
+            .iter()
+            .copied()
+            .map(CipherSuite::from)
+            .collect(),
+        None => {
+            let mut suites: Vec<_> = config
+                .provider
+                .cipher_suites
+                .iter()
+                .filter_map(|cs| match cs.usable_for_protocol(cx.common.protocol) {
+                    true => Some(cs.suite()),
+                    false => None,
+                })
+                .collect();
+
+            if supported_versions.tls12 {
+                // We don't do renegotiation at all, in fact.
+                suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+            }
+            suites
+        }
+    };
+
+    // Shape the ClientHello per the configured profile.
+    if profile.advertise_tls12 && !forbids_tls12 {
+        supported_versions.tls12 = true;
+        exts.supported_versions = Some(supported_versions);
+        if exts.session_ticket.is_none() {
+            exts.session_ticket = Some(ClientSessionTicket::Request);
+        }
+    }
+
+    if let Some(grease) = input.hello.grease {
+        cipher_suites.insert(0, CipherSuite::from(grease.cipher_suite));
+
+        if let Some(groups) = exts.named_groups.as_mut() {
+            groups.insert(0, NamedGroup::from(grease.named_group));
+        }
+
+        if let Some(schemes) = exts.signature_schemes.as_mut() {
+            schemes.insert(0, crate::SignatureScheme::from(grease.signature_scheme));
+        }
+
+        // A retry may only have a share for the group the server asked for.
+        let group_requested = retryreq.is_some_and(|retry| retry.key_share.is_some());
+        if let Some(shares) = exts
+            .key_shares
+            .as_mut()
+            .filter(|_| !group_requested)
+        {
+            shares.insert(
+                0,
+                KeyShareEntry::new(
+                    NamedGroup::from(grease.named_group),
+                    Grease::KEY_SHARE_PAYLOAD,
+                ),
+            );
+        }
+
+        supported_versions.grease = Some(grease.version);
+        exts.supported_versions = Some(supported_versions);
+
+        exts.raw_extensions = vec![
+            RawExtension::empty(grease.first_extension),
+            RawExtension {
+                typ: grease.last_extension,
+                payload: Grease::LAST_EXTENSION_PAYLOAD.to_vec(),
+            },
+        ];
+        exts.grease_extensions =
+            Some([grease.first_extension, grease.last_extension].map(ExtensionType::from));
+    }
+
+    if !profile.extensions.is_empty() {
+        let already_used = exts.collect_used();
+        for raw in &profile.extensions {
+            let ext_type = ExtensionType::from(raw.typ);
+            if !already_used.contains(&ext_type)
+                && !exts
+                    .raw_extensions
+                    .iter()
+                    .any(|existing| existing.typ == raw.typ)
+            {
+                exts.raw_extensions.push(raw.clone());
+            }
+        }
+    }
+
+    if let Some(order) = &profile.extension_order {
+        exts.extension_order = Some(
+            order
+                .iter()
+                .copied()
+                .map(ExtensionType::from)
+                .collect(),
+        );
     }
 
     let mut chp_payload = ClientHelloPayload {
@@ -391,6 +492,10 @@ fn emit_client_hello_for_retry(
                 &chp_payload,
             )),
             _ => None,
+        })
+        .or_else(|| {
+            (profile.grease_ech && supported_versions.tls13)
+                .then(|| grease_ech(config.provider.secure_random))
         });
 
     match (cx.data.ech_status, &mut ech_state) {
@@ -422,7 +527,7 @@ fn emit_client_hello_for_retry(
     }
 
     // Note what extensions we sent.
-    input.hello.sent_extensions = chp_payload.collect_used();
+    input.hello.sent_extensions = chp_payload.all_sent_extensions();
     input.hello.offered_cipher_suites = chp_payload.cipher_suites.clone();
 
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));

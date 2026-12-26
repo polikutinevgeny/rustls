@@ -890,3 +890,294 @@ fn roots() -> RootCertStore {
     .unwrap();
     r
 }
+
+#[cfg(any(feature = "ring", feature = "aws_lc_rs"))]
+mod client_hello_profile_tests {
+    use super::*;
+    use crate::client::ClientHelloProfile;
+    use crate::msgs::handshake::RawExtension;
+
+    struct WireClientHello {
+        cipher_suites: Vec<u16>,
+        extensions: Vec<(u16, Vec<u8>)>,
+    }
+
+    impl WireClientHello {
+        fn capture(config: ClientConfig) -> Self {
+            let mut conn =
+                ClientConnection::new(config.into(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut bytes = Vec::new();
+            conn.write_tls(&mut bytes).unwrap();
+
+            let message = OutboundOpaqueMessage::read(&mut Reader::init(&bytes))
+                .unwrap()
+                .into_plain_message();
+            match Message::try_from(message).unwrap() {
+                Message {
+                    payload:
+                        MessagePayload::Handshake {
+                            parsed: HandshakeMessagePayload(HandshakePayload::ClientHello(_)),
+                            ..
+                        },
+                    ..
+                } => {}
+                other => panic!("unexpected message {other:?}"),
+            }
+
+            Self::parse(&bytes)
+        }
+
+        fn parse(record: &[u8]) -> Self {
+            let record_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+            let handshake = &record[5..5 + record_len];
+            assert_eq!(handshake[0], 0x01, "not a ClientHello");
+
+            let hs_len = u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize;
+            let body = handshake[4..4 + hs_len].to_vec();
+
+            let mut at = 2 + 32;
+            at += 1 + body[at] as usize;
+
+            let suites_len = u16::from_be_bytes([body[at], body[at + 1]]) as usize;
+            at += 2;
+            let cipher_suites = body[at..at + suites_len]
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            at += suites_len;
+
+            at += 1 + body[at] as usize;
+
+            let exts_len = u16::from_be_bytes([body[at], body[at + 1]]) as usize;
+            at += 2;
+            let exts_end = at + exts_len;
+
+            let mut extensions = Vec::new();
+            while at < exts_end {
+                let typ = u16::from_be_bytes([body[at], body[at + 1]]);
+                let len = u16::from_be_bytes([body[at + 2], body[at + 3]]) as usize;
+                at += 4;
+                extensions.push((typ, body[at..at + len].to_vec()));
+                at += len;
+            }
+            assert_eq!(at, exts_end);
+            assert_eq!(at, body.len());
+
+            Self {
+                cipher_suites,
+                extensions,
+            }
+        }
+
+        fn extension_types(&self) -> Vec<u16> {
+            self.extensions
+                .iter()
+                .map(|(typ, _)| *typ)
+                .collect()
+        }
+
+        fn extension(&self, typ: u16) -> Option<&[u8]> {
+            self.extensions
+                .iter()
+                .find(|(t, _)| *t == typ)
+                .map(|(_, body)| body.as_slice())
+        }
+
+        fn named_groups(&self) -> Vec<u16> {
+            let body = self
+                .extension(10)
+                .expect("no supported_groups");
+            body[2..]
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect()
+        }
+
+        fn key_shares(&self) -> Vec<(u16, Vec<u8>)> {
+            let body = self
+                .extension(51)
+                .expect("no key_share");
+            let mut at = 2;
+            let mut out = Vec::new();
+            while at < body.len() {
+                let group = u16::from_be_bytes([body[at], body[at + 1]]);
+                let len = u16::from_be_bytes([body[at + 2], body[at + 3]]) as usize;
+                at += 4;
+                out.push((group, body[at..at + len].to_vec()));
+                at += len;
+            }
+            out
+        }
+
+        fn versions(&self) -> Vec<u16> {
+            let body = self
+                .extension(43)
+                .expect("no supported_versions");
+            body[1..]
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect()
+        }
+    }
+
+    fn is_grease(value: u16) -> bool {
+        let [high, low] = value.to_be_bytes();
+        high == low && low & 0x0f == 0x0a
+    }
+
+    fn config_with_profile(profile: ClientHelloProfile) -> ClientConfig {
+        #[cfg(feature = "aws_lc_rs")]
+        let provider = crate::crypto::aws_lc_rs::default_provider();
+        #[cfg(all(not(feature = "aws_lc_rs"), feature = "ring"))]
+        let provider = crate::crypto::ring::default_provider();
+
+        let mut config = ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_no_client_auth();
+        config.client_hello_profile = Arc::new(profile);
+        config
+    }
+
+    #[test]
+    fn default_profile_changes_nothing() {
+        let hello = WireClientHello::capture(config_with_profile(Default::default()));
+        assert!(
+            !hello
+                .cipher_suites
+                .iter()
+                .copied()
+                .any(is_grease)
+        );
+        assert!(
+            !hello
+                .extension_types()
+                .into_iter()
+                .any(is_grease)
+        );
+        assert!(
+            !hello
+                .named_groups()
+                .into_iter()
+                .any(is_grease)
+        );
+        assert!(hello.cipher_suites.contains(&0x00ff));
+    }
+
+    #[test]
+    fn grease_and_raw_extensions_and_cipher_list_work() {
+        let chrome = vec![
+            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0x009c, 0x009d,
+            0x002f, 0x0035,
+        ];
+        let hello = WireClientHello::capture(config_with_profile(ClientHelloProfile {
+            grease: true,
+            grease_ech: true,
+            cipher_suites: Some(chrome.clone()),
+            signature_schemes: Some(vec![
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::RSA_PSS_SHA256,
+            ]),
+            extensions: vec![
+                RawExtension::empty(0x0012),
+                RawExtension {
+                    typ: 0x44cd,
+                    payload: b"\x00\x03\x02h2".to_vec(),
+                },
+                RawExtension {
+                    typ: 0xff01,
+                    payload: vec![0],
+                },
+                // Duplicate of server_name(0x0000) must be ignored rather than emitted twice.
+                RawExtension::empty(0x0000),
+            ],
+            ..Default::default()
+        }));
+
+        assert!(is_grease(hello.cipher_suites[0]));
+        assert_eq!(hello.cipher_suites[1..], chrome);
+        assert!(!hello.cipher_suites.contains(&0x00ff));
+        assert!(is_grease(hello.named_groups()[0]));
+        assert!(is_grease(hello.versions()[0]));
+        assert_eq!(hello.key_shares()[0].1, vec![0x00]);
+
+        let types = hello.extension_types();
+        assert!(is_grease(types[0]));
+        assert!(is_grease(*types.last().unwrap()));
+        assert_ne!(types[0], *types.last().unwrap());
+        assert_eq!(
+            types
+                .iter()
+                .filter(|&&t| t == 0x0000)
+                .count(),
+            1
+        );
+        assert_eq!(hello.extension(0x0012), Some(&[][..]));
+        assert_eq!(hello.extension(0x44cd), Some(&b"\x00\x03\x02h2"[..]));
+        assert_eq!(hello.extension(0xff01), Some(&[0][..]));
+
+        let ech = hello
+            .extension(0xfe0d)
+            .expect("grease ECH missing");
+        let payload_len = u16::from_be_bytes([ech[40], ech[41]]);
+        assert!([144, 176, 208, 240].contains(&payload_len));
+
+        let sig_body = hello
+            .extension(13)
+            .expect("no signature_algorithms");
+        let sigs: Vec<u16> = sig_body[2..]
+            .chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
+        assert!(is_grease(sigs[0]));
+        assert_eq!(&sigs[1..], &[0x0403, 0x0804]);
+    }
+
+    #[test]
+    fn deterministic_extension_order_is_preserved() {
+        let preferred = vec![
+            0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0023, 0x0033, 0x002b, 0x000d,
+        ];
+        let hello = WireClientHello::capture(config_with_profile(ClientHelloProfile {
+            grease: false,
+            grease_ech: true,
+            extension_order: Some(preferred.clone()),
+            extensions: vec![RawExtension {
+                typ: 0xff01,
+                payload: vec![0],
+            }],
+            ..Default::default()
+        }));
+
+        let types = hello.extension_types();
+        assert_eq!(&types[..preferred.len()], &preferred[..]);
+        assert!(types.contains(&0xfe0d));
+    }
+
+    #[test]
+    fn advertise_tls12_emits_version_and_session_ticket_on_tls13_only_config() {
+        #[cfg(feature = "aws_lc_rs")]
+        let provider = crate::crypto::aws_lc_rs::default_provider();
+        #[cfg(all(not(feature = "aws_lc_rs"), feature = "ring"))]
+        let provider = crate::crypto::ring::default_provider();
+
+        let mut config = ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&crate::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_no_client_auth();
+        config.client_hello_profile = Arc::new(ClientHelloProfile {
+            grease: true,
+            advertise_tls12: true,
+            ..Default::default()
+        });
+
+        let hello = WireClientHello::capture(config);
+        let versions = hello.versions();
+        assert!(is_grease(versions[0]));
+        assert_eq!(&versions[1..], &[0x0304, 0x0303]);
+        assert_eq!(hello.extension(0x0023), Some(&[][..]));
+    }
+}

@@ -703,3 +703,55 @@ fn reality_rejects_ech_and_client_authentication_configuration() {
         Err(Error::General(_))
     ));
 }
+
+#[test]
+fn reality_handshake_completes_with_chrome_client_hello_profile() {
+    let provider = aws_lc_rs::default_provider();
+    let mut client_cfg =
+        make_client_config_with_versions(KeyType::EcdsaP256, &[&rustls::version::TLS13], &provider);
+    client_cfg.client_hello_profile = Arc::new(rustls::client::ClientHelloProfile {
+        grease: true,
+        grease_ech: true,
+        advertise_tls12: true,
+        cipher_suites: Some(vec![
+            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0x009c, 0x009d,
+            0x002f, 0x0035,
+        ]),
+        signature_schemes: Some(vec![
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+        ]),
+        extensions: vec![
+            rustls::RawExtension::empty(0x0012),
+            rustls::RawExtension {
+                typ: 0x44cd,
+                payload: b"\x00\x03\x02h2".to_vec(),
+            },
+            rustls::RawExtension {
+                typ: 0xff01,
+                payload: vec![0],
+            },
+        ],
+        extension_order: None,
+    });
+
+    let server_cfg = rustls_test::make_server_config_with_versions(
+        KeyType::EcdsaP256,
+        &[&rustls::version::TLS13],
+        &provider,
+    );
+    let mut client = ClientConnection::new_reality(
+        Arc::new(client_cfg),
+        "localhost".try_into().unwrap(),
+        Box::new(Hooks(Arc::default())),
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_cfg)).unwrap();
+
+    do_handshake(&mut client, &mut server);
+    assert!(!client.is_handshaking());
+    assert!(!server.is_handshaking());
+}

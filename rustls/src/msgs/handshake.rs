@@ -698,6 +698,9 @@ impl TlsListElement for KeyShareEntry {
 pub(crate) struct SupportedProtocolVersions {
     pub(crate) tls13: bool,
     pub(crate) tls12: bool,
+
+    /// Optional RFC 8701 GREASE value advertised ahead of real protocol versions.
+    pub(crate) grease: Option<u16>,
 }
 
 impl SupportedProtocolVersions {
@@ -720,6 +723,9 @@ impl SupportedProtocolVersions {
 impl Codec<'_> for SupportedProtocolVersions {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let inner = LengthPrefixedBuffer::new(Self::LIST_LENGTH, bytes);
+        if let Some(grease) = self.grease {
+            ProtocolVersion::from(grease).encode(inner.buf);
+        }
         if self.tls13 {
             ProtocolVersion::TLSv1_3.encode(inner.buf);
         }
@@ -740,7 +746,11 @@ impl Codec<'_> for SupportedProtocolVersions {
             };
         }
 
-        Ok(Self { tls13, tls12 })
+        Ok(Self {
+            tls13,
+            tls12,
+            grease: None,
+        })
     }
 }
 
@@ -868,6 +878,34 @@ impl Codec<'_> for ServerTicketRequestHint {
     }
 }
 
+/// An extension rustls does not model, carried verbatim in a `ClientHello`.
+///
+/// See [`ClientHelloProfile`][crate::client::ClientHelloProfile].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawExtension {
+    /// Extension type, as it goes on the wire.
+    pub typ: u16,
+    /// Extension body, without the type and length header.
+    pub payload: Vec<u8>,
+}
+
+impl RawExtension {
+    /// An extension with an empty body, e.g. `signed_certificate_timestamp`.
+    pub fn empty(typ: u16) -> Self {
+        Self {
+            typ,
+            payload: Vec::new(),
+        }
+    }
+
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.typ.encode(bytes);
+        let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
+        body.buf
+            .extend_from_slice(&self.payload);
+    }
+}
+
 extension_struct! {
     /// A representation of extensions present in a `ClientHello` message
     ///
@@ -978,6 +1016,16 @@ extension_struct! {
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        /// Verbatim extensions configured by `ClientHelloProfile`.
+        pub(crate) raw_extensions: Vec<RawExtension>,
+
+        /// The types of the two GREASE extensions to write first and last
+        /// (before any `PreSharedKey` offer).
+        pub(crate) grease_extensions: Option<[ExtensionType; 2]>,
+
+        /// Optional deterministic extension ordering for profiles such as Firefox.
+        pub(crate) extension_order: Option<Vec<ExtensionType>>,
     }
 }
 
@@ -1010,6 +1058,9 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            raw_extensions,
+            grease_extensions,
+            extension_order,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1038,11 +1089,60 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            raw_extensions,
+            grease_extensions,
+            extension_order,
         }
     }
 
     pub(crate) fn used_extensions_in_encoding_order(&self) -> Vec<ExtensionType> {
-        let mut exts = self.order_insensitive_extensions_in_random_order();
+        if let Some(preferred) = &self.extension_order {
+            let mut exts = Vec::new();
+            if let Some([first, _]) = self.grease_extensions {
+                exts.push(first);
+            }
+            let mut remaining = self.all_sent_extensions();
+            remaining.retain(|ext| {
+                !matches!(
+                    ext,
+                    ExtensionType::PreSharedKey
+                        | ExtensionType::EncryptedClientHelloOuterExtensions
+                ) && !self.contiguous_extensions.contains(ext)
+                    && !self
+                        .grease_extensions
+                        .is_some_and(|grease| grease.contains(ext))
+            });
+
+            for &ext in preferred {
+                if let Some(pos) = remaining
+                    .iter()
+                    .position(|candidate| *candidate == ext)
+                {
+                    exts.push(remaining.remove(pos));
+                }
+            }
+            exts.extend(remaining);
+            exts.extend(&self.contiguous_extensions);
+            if self
+                .encrypted_client_hello_outer
+                .is_some()
+            {
+                exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
+            }
+            if let Some([_, last]) = self.grease_extensions {
+                exts.push(last);
+            }
+            if self.preshared_key_offer.is_some() {
+                exts.push(ExtensionType::PreSharedKey);
+            }
+            return exts;
+        }
+
+        let mut exts = Vec::new();
+        if let Some([first, _]) = self.grease_extensions {
+            exts.push(first);
+        }
+        exts.extend(self.order_insensitive_extensions_in_random_order());
         exts.extend(&self.contiguous_extensions);
 
         if self
@@ -1051,8 +1151,11 @@ impl ClientExtensions<'_> {
         {
             exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
         }
-        if self.encrypted_client_hello.is_some() {
+        if self.encrypted_client_hello.is_some() && self.grease_extensions.is_none() {
             exts.push(ExtensionType::EncryptedClientHello);
+        }
+        if let Some([_, last]) = self.grease_extensions {
+            exts.push(last);
         }
         if self.preshared_key_offer.is_some() {
             exts.push(ExtensionType::PreSharedKey);
@@ -1060,30 +1163,33 @@ impl ClientExtensions<'_> {
         exts
     }
 
+    /// Every extension type this hello carries, including `raw_extensions`.
+    pub(crate) fn all_sent_extensions(&self) -> Vec<ExtensionType> {
+        let mut exts = self.collect_used();
+        exts.extend(
+            self.raw_extensions
+                .iter()
+                .map(|raw| ExtensionType::from(raw.typ)),
+        );
+        exts
+    }
+
     /// Returns extensions which don't need a specific order, in randomized order.
-    ///
-    /// Extensions are encoded in three portions:
-    ///
-    /// - First, extensions not otherwise dealt with by other cases.
-    ///   These are encoded in random order, controlled by `self.order_seed`,
-    ///   and this is the set of extensions returned by this function.
-    ///
-    /// - Second, extensions named in `self.contiguous_extensions`, in the order
-    ///   given by that field.
-    ///
-    /// - Lastly, any ECH and PSK extensions (in that order).  These
-    ///   are required to be last by the standard.
     fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
-        let mut order = self.collect_used();
+        let mut order = self.all_sent_extensions();
 
         // Remove extensions which have specific order requirements.
-        order.retain(|ext| {
-            !(matches!(
-                ext,
-                ExtensionType::PreSharedKey
-                    | ExtensionType::EncryptedClientHello
-                    | ExtensionType::EncryptedClientHelloOuterExtensions
-            ) || self.contiguous_extensions.contains(ext))
+        order.retain(|ext| match ext {
+            ExtensionType::PreSharedKey | ExtensionType::EncryptedClientHelloOuterExtensions => {
+                false
+            }
+            ExtensionType::EncryptedClientHello => self.grease_extensions.is_some(),
+            _ => {
+                !self.contiguous_extensions.contains(ext)
+                    && !self
+                        .grease_extensions
+                        .is_some_and(|grease| grease.contains(ext))
+            }
         });
 
         order.sort_by_cached_key(|new_ext| {
@@ -1105,7 +1211,14 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
         for item in order {
-            self.encode_one(item, body.buf);
+            match self
+                .raw_extensions
+                .iter()
+                .find(|raw| ExtensionType::from(raw.typ) == item)
+            {
+                Some(raw) => raw.encode(body.buf),
+                None => self.encode_one(item, body.buf),
+            }
         }
     }
 
@@ -1756,8 +1869,10 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |_unk| {
-                Err(InvalidMessage::UnknownCertificateExtension)
+            out.read_one(&mut sub, |unk| match unk {
+                // Allowed when the client offered SCT via ClientHelloProfile.
+                ExtensionType::SCT => Ok(()),
+                _ => Err(InvalidMessage::UnknownCertificateExtension),
             })?;
         }
 
